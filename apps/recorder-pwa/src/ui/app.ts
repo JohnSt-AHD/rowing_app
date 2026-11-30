@@ -386,11 +386,17 @@ export function mountApp(root: HTMLElement): void {
     return `${m}:${String(s).padStart(2, '0')}`;
   }
 
+  function formatDistanceParts(metres: number | null | undefined): { value: string; unit: string } {
+    if (metres == null || !Number.isFinite(metres) || metres < 0) return { value: '—', unit: '' };
+    if (metres < 1000) return { value: String(Math.round(metres)), unit: 'm' };
+    return { value: (metres / 1000).toFixed(2), unit: 'km' };
+  }
+
   function formatDistanceM(metres: number | null | undefined): string {
-    if (metres == null || !Number.isFinite(metres) || metres < 0) return '—';
-    // Non-breaking space so "149 m" / "1.20 km" stay on one line in the overlay.
-    if (metres < 1000) return `${Math.round(metres)}\u00A0m`;
-    return `${(metres / 1000).toFixed(2)}\u00A0km`;
+    const { value, unit } = formatDistanceParts(metres);
+    // Non-breaking space so "149 m" / "1.20 km" stay on one line.
+    if (!unit) return value;
+    return `${value}\u00A0${unit}`;
   }
 
   async function enterStageFullscreen(): Promise<void> {
@@ -1044,7 +1050,10 @@ export function mountApp(root: HTMLElement): void {
     setHudText('[data-hud-spm]', displaySpm);
 
     setHudText('[data-hud-hr]', stats?.lastHr != null ? String(stats.lastHr) : '—');
+    const distanceParts = formatDistanceParts(stats?.distanceM);
     setHudText('[data-hud-distance]', formatDistanceM(stats?.distanceM));
+    setHudText('[data-hud-distance-value]', distanceParts.value);
+    setHudText('[data-hud-distance-unit]', distanceParts.unit);
 
     const liveSpm =
       spm != null && spm > 0 ? spm : avgSpm != null && avgSpm > 0 ? avgSpm : null;
@@ -1535,28 +1544,25 @@ export function mountApp(root: HTMLElement): void {
     if (variant === 'overlay') {
       return `
       <div class="${wrapClass}">
-        <div class="session-metric session-metric--pace-overlay">
+        <div class="session-overlay-ticket">
+          <span class="session-metric__value" data-hud-spm>—</span>
+          <span class="session-overlay-unit">strokes/min</span>
+        </div>
+        <div class="session-overlay-ticket session-overlay-ticket--pace">
           <span class="session-metric__value" data-hud-split>—</span>
-          <span class="session-metric__sep" aria-hidden="true">–</span>
           <span class="session-metric__prog" data-hud-prog>—</span>
         </div>
-        <div class="session-live-hud__metrics session-live-hud__metrics--overlay">
-          <div class="session-metric session-metric--timer">
-            <span class="session-metric__value" data-hud-timer-metric>0:00</span>
-            <span class="session-metric__label">Time</span>
-          </div>
-          <div class="session-metric session-metric--spm">
-            <span class="session-metric__value" data-hud-spm>—</span>
-            <span class="session-metric__label">SPM</span>
-          </div>
-          <div class="session-metric session-metric--hr">
-            <span class="session-metric__value" data-hud-hr>—</span>
-            <span class="session-metric__label">HR <span class="hr-indicator hr-indicator--inline" data-hr-indicator data-connected="0" title="HR not connected"><span class="hr-indicator__dot" aria-hidden="true"></span></span></span>
-          </div>
-          <div class="session-metric session-metric--distance">
-            <span class="session-metric__value" data-hud-distance>—</span>
-            <span class="session-metric__label">Dist</span>
-          </div>
+        <div class="session-overlay-ticket">
+          <span class="session-metric__value" data-hud-distance-value>—</span>
+          <span class="session-overlay-unit" data-hud-distance-unit></span>
+        </div>
+        <div class="session-overlay-ticket">
+          <span class="session-metric__value" data-hud-timer-metric>0:00</span>
+          <span class="session-overlay-unit">time</span>
+        </div>
+        <div class="session-overlay-ticket">
+          <span class="session-metric__value" data-hud-hr>—</span>
+          <span class="session-overlay-unit">Hr</span>
         </div>
       </div>`;
     }
