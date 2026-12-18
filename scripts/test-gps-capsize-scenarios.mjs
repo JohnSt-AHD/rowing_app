@@ -174,7 +174,29 @@ function recallSample(t, lat, lon) {
   };
 }
 
+async function seedLiveGps(deviceId, endT, lat, lon, sessionId = `s-${deviceId}`, boatMeta = {}) {
+  const samples = [];
+  const start = endT - 3 * 60 * 1000;
+  for (let t = start; t <= endT - 10_000; t += 10_000) {
+    const step = Math.round((t - start) / 10_000);
+    samples.push(
+      gpsSample(t, lat + step * 0.00001, lon, {
+        spd: 2,
+        acc: 5,
+        sampleSource: 'recorder_track',
+        fixMs: t,
+      }),
+    );
+  }
+  return store.recordBatch(ORG, sessionId, deviceId, deviceId, samples, undefined, {
+    boatName: deviceId,
+    ...boatMeta,
+  });
+}
+
 async function ingest(deviceId, samples, sessionId = `s-${deviceId}`, boatMeta = {}) {
+  const tip = (samples || []).find((s) => s?.derived?.capsize === true && s.gps && Number.isFinite(s.t));
+  if (tip) await seedLiveGps(deviceId, tip.t, tip.gps.lat, tip.gps.lon, sessionId, boatMeta);
   return store.recordBatch(ORG, sessionId, deviceId, deviceId, samples, undefined, {
     boatName: deviceId,
     ...boatMeta,
@@ -1039,6 +1061,105 @@ console.log('\n== GPS / network regain ==');
 // Capsize
 // ---------------------------------------------------------------------------
 console.log('\n== Capsize (ingest-store / capsize-clear, in-memory) ==');
+
+{
+  const fixes = [];
+  const t0 = 1_800_000;
+  for (let t = t0 - 180_000; t <= t0; t += 10_000) fixes.push({ t, lat: 1, lon: 2 });
+  const pin = store.capsizePinFromFixes(t0, fixes);
+  check('3 min track, 10s gaps: capsize pin is the newest fix', pin && pin.t === t0, {
+    detail: `t=${pin?.t}`,
+  });
+  check(
+    'one fresh fix and a 4h-old fix: capsize not accepted',
+    store.capsizePinFromFixes(t0, [
+      { t: t0 - 4 * 60 * 60 * 1000, lat: 1, lon: 2 },
+      { t: t0, lat: 3, lon: 4 },
+    ]) == null,
+  );
+  check(
+    '14s of fixes after a long hole: capsize not accepted',
+    store.capsizePinFromFixes(t0, [
+      { t: t0, lat: 1, lon: 2 },
+      { t: t0 + 8_000, lat: 1, lon: 2 },
+      { t: t0 + 14_000, lat: 1, lon: 2 },
+    ]) == null,
+  );
+}
+
+{
+  const id = 'cap-no-track';
+  const pos = offset(0, 20);
+  await store.recordBatch(ORG, `s-${id}`, id, id, [tipSample(Date.now(), pos.lat, pos.lon)], undefined, {
+    boatName: id,
+  });
+  const a = await capsizeOf(id);
+  check('tip with no 3 min GPS track: alarm not raised', !a.capsize, {
+    detail: `capsize=${a.capsize}`,
+  });
+}
+
+{
+  const id = 'cap-gap-then-fixes';
+  const pos = offset(0, 30);
+  const t0 = Date.now();
+  await store.recordBatch(
+    ORG,
+    `s-${id}`,
+    id,
+    id,
+    [gpsSample(t0 - 4 * 60 * 60 * 1000, pos.lat, pos.lon, { spd: 3, acc: 2, sampleSource: 'recorder_track', fixMs: t0 - 4 * 60 * 60 * 1000 })],
+    undefined,
+    { boatName: id },
+  );
+  await store.recordBatch(
+    ORG,
+    `s-${id}`,
+    id,
+    id,
+    [
+      { t: t0, motion: { ax: 0.2, ay: 0.1, az: -9.5 }, derived: { capsize: true, tiltDeg: 128 } },
+      gpsSample(t0 + 3_000, pos.lat, pos.lon, { spd: 0, acc: 7.4, sampleSource: 'recorder_track', fixMs: t0 + 3_000 }),
+      gpsSample(t0 + 11_000, pos.lat, pos.lon, { spd: 0, acc: 7.6, sampleSource: 'recorder_track', fixMs: t0 + 11_000 }),
+    ],
+    undefined,
+    { boatName: id },
+  );
+  const a = await capsizeOf(id);
+  check('shed pattern: old fix plus a few new points does not raise', !a.capsize, {
+    detail: `capsize=${a.capsize}`,
+  });
+}
+
+{
+  const id = 'cap-track-arrives';
+  const pos = offset(0, 35);
+  const t0 = Date.now();
+  const prior = [];
+  for (let t = t0 - 180_000; t <= t0 - 90_000; t += 10_000) {
+    prior.push(gpsSample(t, pos.lat, pos.lon, { spd: 2, acc: 5, sampleSource: 'recorder_track', fixMs: t }));
+  }
+  await store.recordBatch(ORG, `s-${id}`, id, id, prior, undefined, { boatName: id });
+  await store.recordBatch(
+    ORG,
+    `s-${id}`,
+    id,
+    id,
+    [{ t: t0, motion: { ax: 0.2, ay: 0.1, az: -9.5 }, derived: { capsize: true, tiltDeg: 120 } }],
+    undefined,
+    { boatName: id },
+  );
+  const waiting = await capsizeOf(id);
+  const bridge = [];
+  for (let t = t0 - 70_000; t <= t0 - 10_000; t += 20_000) {
+    bridge.push(gpsSample(t, pos.lat, pos.lon, { spd: 2, acc: 5, sampleSource: 'recorder_track', fixMs: t }));
+  }
+  await store.recordBatch(ORG, `s-${id}`, id, id, bridge, undefined, { boatName: id });
+  const a = await capsizeOf(id);
+  check('track completes within 60s: alarm raised on the fresh fix', !waiting.capsize && a.capsize && a.phase === 'active', {
+    detail: `before=${waiting.capsize} after=${a.capsize}`,
+  });
+}
 
 {
   const id = 'cap-stay';

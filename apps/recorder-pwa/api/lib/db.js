@@ -2022,6 +2022,55 @@ function attachGpsToSample(sample, fix) {
   };
 }
 
+async function listDeviceGpsFixes(orgId, uniqueId, fromMs, toMs) {
+  const sql = await getSql();
+  const from = Number(fromMs);
+  const to = Number(toMs);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return [];
+  const rows = await sql`
+    SELECT t_ms, latitude, longitude, accuracy, speed, course
+    FROM rnz_samples
+    WHERE org_id = ${orgId}
+      AND unique_id = ${String(uniqueId)}
+      AND t_ms >= ${from}
+      AND t_ms <= ${to}
+      AND latitude IS NOT NULL
+      AND longitude IS NOT NULL
+    ORDER BY t_ms ASC
+    LIMIT 800
+  `;
+  return rows.rows.map((row) => ({
+    t: Number(row.t_ms),
+    lat: Number(row.latitude),
+    lon: Number(row.longitude),
+    acc:
+      row.accuracy != null && Number.isFinite(Number(row.accuracy))
+        ? Number(row.accuracy)
+        : null,
+    spd: row.speed != null && Number.isFinite(Number(row.speed)) ? Number(row.speed) : null,
+    hdg: row.course != null && Number.isFinite(Number(row.course)) ? Number(row.course) : null,
+  }));
+}
+
+async function markCapsizeSample(orgId, uniqueId, tMs, pin = {}) {
+  const sql = await getSql();
+  const t = Number(tMs);
+  if (!Number.isFinite(t)) return 0;
+  const lat = pin.lat != null && Number.isFinite(Number(pin.lat)) ? Number(pin.lat) : null;
+  const lon = pin.lon != null && Number.isFinite(Number(pin.lon)) ? Number(pin.lon) : null;
+  const rows = await sql`
+    UPDATE rnz_samples
+    SET capsize = true,
+        latitude = COALESCE(latitude, ${lat}),
+        longitude = COALESCE(longitude, ${lon})
+    WHERE org_id = ${orgId}
+      AND unique_id = ${String(uniqueId)}
+      AND t_ms = ${t}
+    RETURNING id
+  `;
+  return rows.rows.length;
+}
+
 async function fetchDeviceLastGps(orgId, uniqueId) {
   const sql = await getSql();
   const rows = await sql`
@@ -4733,6 +4782,8 @@ module.exports = {
   clearCapsizeAlertDb,
   markCapsizeRespondingDb,
   getCapsizeClearedAtMs,
+  listDeviceGpsFixes,
+  markCapsizeSample,
   getCapsizeAlerts,
   maintainCapsizeAlerts,
   expireStaleCapsizeAlertsDb,

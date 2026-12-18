@@ -155,6 +155,16 @@ function findBoatParkAt(lat, lon, geofences) {
   return findSessionRestrictionAt(lat, lon, geofences);
 }
 
+/**
+ * True when this point is in a zone that has capsize switched off
+ * (inside a boat park, or outside a lake).
+ */
+function capsizeDisabledAt(lat, lon, geofences) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  const match = findSessionRestrictionAt(lat, lon, geofences);
+  return Boolean(match && match.disableCapsize === true);
+}
+
 function economyIntervalSecFromInput(input) {
   const unified = Number(input?.economyIntervalSec ?? input?.economy_interval_sec);
   if (Number.isFinite(unified) && unified >= 1) return Math.max(1, unified);
@@ -388,6 +398,7 @@ module.exports = {
   isSessionRestrictedAt,
   findSessionRestrictionAt,
   findBoatParkAt,
+  capsizeDisabledAt,
   findNotifyZoneAt,
   findHazardZonesAt,
   entryNotifyMessageFor,

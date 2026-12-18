@@ -22,6 +22,7 @@ const {
   normalizeGeofence,
   isSessionRestrictedAt,
   findSessionRestrictionAt,
+  capsizeDisabledAt,
   findSuppressRecordingAt,
   hasAutoStartZones,
   findAutoStartBlockingAt,
@@ -203,6 +204,45 @@ console.log('\n== RNZ lake + parks: auto-start / auto-stop ==');
   check(
     'outside lake: recording suppressed',
     findSuppressRecordingAt(outsideLake.lat, outsideLake.lon, rnz)?.name === 'Lake Karapiro',
+  );
+}
+
+console.log('\n== Capsize hold ==');
+
+check(
+  'on water: lake capsize-off does not cover the water',
+  capsizeDisabledAt(onWater.lat, onWater.lon, rnz) === false,
+);
+check(
+  'outside lake: capsize off when the lake flag is set',
+  capsizeDisabledAt(outsideLake.lat, outsideLake.lon, rnz) === true,
+);
+check(
+  'inside boat park: capsize off when the park flag is set',
+  capsizeDisabledAt(inPark.lat, inPark.lon, rnz) === true,
+);
+
+{
+  const waterHold = zone({
+    id: 30,
+    name: 'zz Capsize hold — Lake Karapiro',
+    kind: 'boat_park',
+    radiusM: 2000,
+    disableCapsize: true,
+    suppressRecording: false,
+    autoStopOnEnter: false,
+    autoStartOnExit: false,
+  });
+  const held = [...rnz, waterHold];
+  check(
+    'on water inside hold zone: capsize off, recording stays on',
+    capsizeDisabledAt(onWater.lat, onWater.lon, held) === true &&
+      findSuppressRecordingAt(onWater.lat, onWater.lon, held) == null &&
+      findAutoStopZoneAt(onWater.lat, onWater.lon, held) == null,
+  );
+  check(
+    'inside boat park: specific park still wins over the hold zone',
+    findSessionRestrictionAt(inPark.lat, inPark.lon, held)?.name === 'Rowing NZ',
   );
 }
 

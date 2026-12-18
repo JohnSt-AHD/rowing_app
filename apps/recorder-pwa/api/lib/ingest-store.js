@@ -14,16 +14,27 @@ const {
 
 const CAPSIZE_ALERT_MAX_AGE_MS = db.CAPSIZE_ALERT_MAX_AGE_MS ?? 12 * 60 * 60 * 1000;
 const CAPSIZE_GPS_BACKFILL_MAX_AGE_MS = 60 * 1000;
+/** Prior GPS must cover this long, with no longer hole, before a capsize is accepted. */
+const CAPSIZE_TRACK_WINDOW_MS = 3 * 60 * 1000;
+const CAPSIZE_TRACK_MAX_GAP_MS = 30 * 1000;
+/** Newest fix used as the pin, and how long a tip waits for that fix to arrive. */
+const CAPSIZE_TRACK_FRESH_MS = 60 * 1000;
 /** After Acknowledge, ignore tip samples for this long (stops desk-flip re-arm spam). */
 const CAPSIZE_REARM_COOLDOWN_MS = 60_000;
 const { analyzeMotionWindow, MIN_SPM, MAX_SPM } = require('./motion-analysis');
 const { resolveOrg: resolveOrgFromRequest } = require('./org-auth');
-const { findSuppressRecordingAt } = require('./geofence');
+const { findSuppressRecordingAt, capsizeDisabledAt } = require('./geofence');
 const capsizeDayLog = require('./capsize-day-log');
 
 /** Last known GPS per org:device — used to suppress motion/HR while parked. */
 const lastGpsByDevice = globalThis.__rnzLastGpsByDevice ?? new Map();
 globalThis.__rnzLastGpsByDevice = lastGpsByDevice;
+/** Recent fixes per org:device — capsize acceptance looks at this track, not one stale pin. */
+const recentGpsByDevice = globalThis.__rnzRecentGpsByDevice ?? new Map();
+globalThis.__rnzRecentGpsByDevice = recentGpsByDevice;
+/** Capsize waiting up to 60s for a live GPS track before it is dropped. */
+const pendingCapsizeByDevice = globalThis.__rnzPendingCapsizeByDevice ?? new Map();
+globalThis.__rnzPendingCapsizeByDevice = pendingCapsizeByDevice;
 /** Last accepted GPS fix per org:device — used to reject teleports on ingest. */
 const lastAcceptedGpsFix = globalThis.__rnzLastAcceptedGpsFix ?? new Map();
 globalThis.__rnzLastAcceptedGpsFix = lastAcceptedGpsFix;
@@ -498,6 +509,187 @@ function backfillCapsizeGpsInMemory(scopedDevice, samples) {
   }
 }
 
+function noteRecentGpsFix(scopedDevice, fix) {
+  if (!fix || !Number.isFinite(Number(fix.t))) return;
+  const lat = Number(fix.lat);
+  const lon = Number(fix.lon);
+  const t = Number(fix.t);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+  let arr = recentGpsByDevice.get(scopedDevice);
+  if (!arr) {
+    arr = [];
+    recentGpsByDevice.set(scopedDevice, arr);
+  }
+  if (!arr.some((row) => row.t === t)) {
+    arr.push({
+      t,
+      lat,
+      lon,
+      acc: fix.acc != null && Number.isFinite(Number(fix.acc)) ? Number(fix.acc) : null,
+      spd: fix.spd != null && Number.isFinite(Number(fix.spd)) ? Number(fix.spd) : null,
+      hdg: fix.hdg != null && Number.isFinite(Number(fix.hdg)) ? Number(fix.hdg) : null,
+    });
+    arr.sort((a, b) => a.t - b.t);
+  }
+  const newest = arr[arr.length - 1]?.t ?? t;
+  const cutoff = newest - CAPSIZE_TRACK_WINDOW_MS - CAPSIZE_TRACK_MAX_GAP_MS;
+  while (arr.length && arr[0].t < cutoff) arr.shift();
+  if (arr.length > 500) arr.splice(0, arr.length - 500);
+}
+
+function noteRecentGpsFromSamples(scopedDevice, samples) {
+  if (!Array.isArray(samples)) return;
+  for (const sample of samples) {
+    const fix = gpsFromSample(sample);
+    if (fix) noteRecentGpsFix(scopedDevice, fix);
+  }
+}
+
+/**
+ * Pin for a capsize, or null when the previous 3 minutes are not a continuous live track.
+ * The newest fix must be within 60s. A fix older than that is never the pin.
+ * @param {number} capsizeT
+ * @param {Array<{ t: number, lat: number, lon: number }>} fixes
+ */
+function capsizePinFromFixes(capsizeT, fixes) {
+  const t0 = Number(capsizeT);
+  if (!Number.isFinite(t0) || !Array.isArray(fixes) || !fixes.length) return null;
+  const windowStart = t0 - CAPSIZE_TRACK_WINDOW_MS;
+  const from = windowStart - CAPSIZE_TRACK_MAX_GAP_MS;
+  const to = t0 + CAPSIZE_TRACK_FRESH_MS;
+  const sorted = fixes
+    .filter(
+      (f) =>
+        f &&
+        Number.isFinite(Number(f.t)) &&
+        Number.isFinite(Number(f.lat)) &&
+        Number.isFinite(Number(f.lon)) &&
+        Number(f.t) >= from &&
+        Number(f.t) <= to,
+    )
+    .map((f) => ({ ...f, t: Number(f.t), lat: Number(f.lat), lon: Number(f.lon) }))
+    .sort((a, b) => a.t - b.t);
+  if (!sorted.length) return null;
+  let anchor = -1;
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i].t <= windowStart + CAPSIZE_TRACK_MAX_GAP_MS) anchor = i;
+    else break;
+  }
+  if (anchor < 0) return null;
+  let newest = sorted[anchor];
+  for (let i = anchor + 1; i < sorted.length; i++) {
+    if (sorted[i].t - newest.t > CAPSIZE_TRACK_MAX_GAP_MS) break;
+    newest = sorted[i];
+  }
+  if (Math.abs(newest.t - t0) > CAPSIZE_TRACK_FRESH_MS) return null;
+  let pin = null;
+  for (let i = anchor; i < sorted.length; i++) {
+    const f = sorted[i];
+    if (f.t > newest.t) break;
+    if (Math.abs(f.t - t0) > CAPSIZE_TRACK_FRESH_MS) continue;
+    if (!pin || Math.abs(f.t - t0) < Math.abs(pin.t - t0)) pin = f;
+  }
+  return pin;
+}
+
+function capsizeTrackStillOpen(capsizeT, now = Date.now()) {
+  const t = Number(capsizeT);
+  if (!Number.isFinite(t)) return false;
+  return t <= now + 5_000 && now <= t + CAPSIZE_TRACK_FRESH_MS;
+}
+
+async function collectCapsizeTrackFixes(orgId, deviceId, scopedDevice, capsizeT, batchSamples) {
+  const t0 = Number(capsizeT);
+  const from = t0 - CAPSIZE_TRACK_WINDOW_MS - CAPSIZE_TRACK_MAX_GAP_MS;
+  const to = t0 + CAPSIZE_TRACK_FRESH_MS;
+  /** @type {Map<number, { t: number, lat: number, lon: number }>} */
+  const byT = new Map();
+  const add = (fix) => {
+    if (!fix || !Number.isFinite(Number(fix.t))) return;
+    const t = Number(fix.t);
+    if (t < from || t > to) return;
+    const lat = Number(fix.lat);
+    const lon = Number(fix.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    byT.set(t, { ...fix, t, lat, lon });
+  };
+  for (const fix of recentGpsByDevice.get(scopedDevice) || []) add(fix);
+  if (Array.isArray(batchSamples)) {
+    for (const sample of batchSamples) add(gpsFromSample(sample));
+  }
+  if (db.hasDb() && typeof db.listDeviceGpsFixes === 'function') {
+    try {
+      const rows = await db.listDeviceGpsFixes(orgId, deviceId, from, to);
+      for (const fix of rows || []) add(fix);
+    } catch (err) {
+      console.error('[ingest-store] capsize track read failed:', err);
+    }
+  }
+  return [...byT.values()];
+}
+
+async function resolveCapsizePin(orgId, deviceId, scopedDevice, capsizeT, batchSamples) {
+  const fixes = await collectCapsizeTrackFixes(
+    orgId,
+    deviceId,
+    scopedDevice,
+    capsizeT,
+    batchSamples,
+  );
+  return capsizePinFromFixes(capsizeT, fixes);
+}
+
+function attachPinToCapsizeSample(sample, pin) {
+  if (!sample || !pin || gpsFromSample(sample)) return;
+  sample.gps = {
+    lat: pin.lat,
+    lon: pin.lon,
+    ...(pin.acc != null ? { acc: pin.acc } : {}),
+    ...(pin.spd != null ? { spd: pin.spd } : {}),
+    ...(pin.hdg != null ? { hdg: pin.hdg } : {}),
+  };
+}
+
+function restoreCapsizeFlag(orgId, sessionId, capsizeT) {
+  const row = sessions.get(orgSessionKey(orgId, String(sessionId)));
+  if (!row?.samples) return;
+  for (const sample of row.samples) {
+    if (Number(sample.t) !== Number(capsizeT)) continue;
+    if (!sample.derived || typeof sample.derived !== 'object') sample.derived = {};
+    sample.derived.capsize = true;
+  }
+}
+
+async function emitCapsizeAlarm({ orgId, deviceId, capsizeT, pin, boatName }) {
+  const newlyRaised = raiseStickyCapsizeAlert(orgId, deviceId, capsizeT);
+  try {
+    await capsizeDayLog.upsertActive(orgId, {
+      deviceId: String(deviceId),
+      name: boatName || String(deviceId),
+      lat: pin.lat,
+      lon: pin.lon,
+      startedAt: capsizeT,
+    });
+  } catch (err) {
+    console.error('[ingest-store] capsize day-log upsert failed:', err);
+  }
+  if (newlyRaised) {
+    try {
+      const { notifyCapsizeRaised } = require('./capsize-notify');
+      void notifyCapsizeRaised({
+        orgId,
+        deviceId: String(deviceId),
+        eventMs: capsizeT,
+        lat: pin.lat,
+        lon: pin.lon,
+      });
+    } catch (err) {
+      console.error('[ingest-store] capsize email notify failed:', err);
+    }
+  }
+  return newlyRaised;
+}
+
 /**
  * @typedef {{ t: number, gps?: object, motion?: object, hr?: object, derived?: object }} Sample
  * @typedef {{
@@ -648,6 +840,12 @@ function sampleHasCapsizeCleared(sample) {
 function sampleHasCapsizeRecalled(sample) {
   const d = sample?.derived || {};
   return d.capsizeRecalled === true;
+}
+
+function clearSampleCapsize(sample) {
+  if (!sample || typeof sample !== 'object') return;
+  if (sample.derived && typeof sample.derived === 'object') sample.derived.capsize = false;
+  sample.capsize = false;
 }
 
 function getCapsizeHoldUntilUprightMem(orgId, deviceId) {
@@ -1943,6 +2141,14 @@ async function recordBatch(orgId, sessionId, deviceId, athleteId, samples, idemp
   if (skipSuppress) {
     clean.samples = stripManagerSamplePerformance(clean.samples);
   }
+  if (!skipSuppress) {
+    const held = await stripCapsizeWhereDisabled(orgId, scopedDevice, clean.samples);
+    if (held) {
+      console.log(
+        `[ingest-store] capsize held in geofence org=${orgId} device=${deviceId} samples=${held}`,
+      );
+    }
+  }
   const geofenceFilter = skipSuppress
     ? { samples: clean.samples, dropped: 0 }
     : await filterSamplesInsideSuppressZones(
@@ -1963,6 +2169,49 @@ async function recordBatch(orgId, sessionId, deviceId, athleteId, samples, idemp
   // Phone may send capsizeCleared when upright (local notification UX only).
   // Sticky Manager/RowSafe alert stays until crew-safe (or 12h max-age).
   // Coach "on the way" keeps sticky visible. Athlete recall is crew-safe.
+  // A tip is accepted only when the previous 3 minutes of GPS have no gap over 30s
+  // and the newest fix is within 60s. The pin is that fix, never an older cached one.
+  noteRecentGpsFromSamples(scopedDevice, clean.samples);
+  const boatName = String(
+    boatMeta?.boatName || boatMeta?.name || athleteId || deviceId || '',
+  ).trim();
+  const pending = pendingCapsizeByDevice.get(scopedDevice);
+  const batchHasPendingTip =
+    pending &&
+    clean.samples.some(
+      (s) => sampleHasCapsize(s) && Number(s.t) === Number(pending.t),
+    );
+  if (pending && !batchHasPendingTip) {
+    if (!capsizeTrackStillOpen(pending.t, now)) {
+      pendingCapsizeByDevice.delete(scopedDevice);
+    } else {
+      const pendingPin = await resolveCapsizePin(
+        orgId,
+        deviceId,
+        scopedDevice,
+        pending.t,
+        clean.samples,
+      );
+      if (pendingPin) {
+        pendingCapsizeByDevice.delete(scopedDevice);
+        restoreCapsizeFlag(orgId, pending.sessionId, pending.t);
+        if (db.hasDb() && typeof db.markCapsizeSample === 'function') {
+          try {
+            await db.markCapsizeSample(orgId, deviceId, pending.t, pendingPin);
+          } catch (err) {
+            console.error('[ingest-store] capsize sample mark failed:', err);
+          }
+        }
+        await emitCapsizeAlarm({
+          orgId,
+          deviceId,
+          capsizeT: pending.t,
+          pin: pendingPin,
+          boatName: pending.boatName || boatName,
+        });
+      }
+    }
+  }
   let maxCapsizeT = null;
   const athleteRecalled =
     !skipSuppress && clean.samples.some((s) => sampleHasCapsizeRecalled(s));
@@ -1994,56 +2243,44 @@ async function recordBatch(orgId, sessionId, deviceId, athleteId, samples, idemp
     }
     if (Number.isFinite(t) && (maxCapsizeT == null || t > maxCapsizeT)) maxCapsizeT = t;
   }
-  backfillCapsizeGpsInMemory(scopedDevice, clean.samples);
 
   if (maxCapsizeT != null) {
-    const newlyRaised = raiseStickyCapsizeAlert(orgId, deviceId, maxCapsizeT);
-    let lat = null;
-    let lon = null;
-    for (let i = clean.samples.length - 1; i >= 0; i--) {
-      const s = clean.samples[i];
-      if (!sampleHasCapsize(s)) continue;
-      const fix = gpsFromSample(s);
-      if (fix) {
-        lat = fix.lat;
-        lon = fix.lon;
-        break;
-      }
-    }
-    if (lat == null || lon == null) {
-      const cached = lastGpsByDevice.get(scopedDevice);
-      if (cached && cached.lat != null && cached.lon != null) {
-        lat = cached.lat;
-        lon = cached.lon;
-      }
-    }
-    const boatName = String(
-      boatMeta?.boatName || boatMeta?.name || athleteId || deviceId || '',
-    ).trim();
-    try {
-      await capsizeDayLog.upsertActive(orgId, {
-        deviceId: String(deviceId),
-        name: boatName || String(deviceId),
-        lat,
-        lon,
-        startedAt: maxCapsizeT,
-      });
-    } catch (err) {
-      console.error('[ingest-store] capsize day-log upsert failed:', err);
-    }
-    if (newlyRaised) {
-      try {
-        const { notifyCapsizeRaised } = require('./capsize-notify');
-        void notifyCapsizeRaised({
-          orgId,
-          deviceId: String(deviceId),
-          eventMs: maxCapsizeT,
-          lat,
-          lon,
+    const pin = await resolveCapsizePin(
+      orgId,
+      deviceId,
+      scopedDevice,
+      maxCapsizeT,
+      clean.samples,
+    );
+    if (!pin) {
+      if (capsizeTrackStillOpen(maxCapsizeT, now)) {
+        pendingCapsizeByDevice.set(scopedDevice, {
+          t: maxCapsizeT,
+          sessionId,
+          boatName,
         });
-      } catch (err) {
-        console.error('[ingest-store] capsize email notify failed:', err);
+      } else {
+        pendingCapsizeByDevice.delete(scopedDevice);
       }
+      for (const sample of clean.samples) {
+        if (sampleHasCapsize(sample)) clearSampleCapsize(sample);
+      }
+      console.log(
+        `[ingest-store] capsize not accepted (gps track) org=${orgId} device=${deviceId} t=${maxCapsizeT}`,
+      );
+    } else {
+      pendingCapsizeByDevice.delete(scopedDevice);
+      for (const sample of clean.samples) {
+        if (!sampleHasCapsize(sample) || Number(sample.t) !== maxCapsizeT) continue;
+        attachPinToCapsizeSample(sample, pin);
+      }
+      await emitCapsizeAlarm({
+        orgId,
+        deviceId,
+        capsizeT: maxCapsizeT,
+        pin,
+        boatName,
+      });
     }
   }
 
@@ -2293,6 +2530,46 @@ function attachCoachRoleToMapPositions(positions, sessionByDevice) {
     stripCoachPerformanceFields(p);
   }
   return positions;
+}
+
+/**
+ * Clear capsize on samples whose position is inside a zone with capsize switched off.
+ * Uses this sample's GPS, or a last fix from the past minute when the tip has none.
+ * @returns {Promise<number>}
+ */
+async function stripCapsizeWhereDisabled(orgId, scopedDevice, samples) {
+  if (!Array.isArray(samples) || !samples.length) return 0;
+  let geofences = [];
+  try {
+    if (db.hasDb()) geofences = await db.listGeofences(orgId);
+  } catch (err) {
+    console.error('[ingest-store] capsize geofence list failed:', err);
+    return 0;
+  }
+  if (!geofences.length) return 0;
+
+  const cached = lastGpsByDevice.get(scopedDevice) || null;
+  const cacheAge = cached && Number.isFinite(Number(cached.t)) ? Date.now() - Number(cached.t) : Infinity;
+  let last =
+    cached &&
+    cached.lat != null &&
+    cached.lon != null &&
+    cacheAge >= 0 &&
+    cacheAge <= CAPSIZE_TRACK_FRESH_MS
+      ? cached
+      : null;
+  let stripped = 0;
+  for (const sample of samples) {
+    const fix = gpsFromSample(sample);
+    if (fix) last = { lat: fix.lat, lon: fix.lon, t: fix.t };
+    if (!sampleHasCapsize(sample)) continue;
+    const lat = fix?.lat ?? last?.lat;
+    const lon = fix?.lon ?? last?.lon;
+    if (!capsizeDisabledAt(lat, lon, geofences)) continue;
+    clearSampleCapsize(sample);
+    stripped++;
+  }
+  return stripped;
 }
 
 /**
@@ -4423,6 +4700,7 @@ function cors(res) {
 module.exports = {
   MAX_SAMPLES_PER_REQUEST,
   recordBatch,
+  capsizePinFromFixes,
   endSession,
   getSession,
   listDevices,
